@@ -1,0 +1,15 @@
+python -m open_clip_train.main \
+  --dataset-type "csv" \
+  --train-data "OmiClip_train_data/text.csv" \
+  --csv-img-key "img_path" \
+  --csv-caption-key "Gene Sentence" \
+  --csv-separator "," \
+  --model "coca_ViT-L-14" \
+  --pretrained ./model/open_clip_pytorch_model.bin \
+  --batch-size 64 \
+  --lr 5e-6 \
+  --wd 0.1 \
+  --warmup 1000 \
+  --epochs 5000 \
+  --workers 8 \
+  --report-to "tensorboard"

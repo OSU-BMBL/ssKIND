@@ -1,0 +1,3 @@
+# NeuroCLIP traning
+
+The traning framework is based on the [open_clip](https://github.com/mlfoundations/open_clip). Following the install instructions of open_clip for environment config. The pretrained model is based on the OmiCLIP backbone. The traning script is `./training.sh`. The trained weights could be download from [Google Drive](https://drive.google.com/file/d/1TMQrVmR093RYcqsp_u70r7iqdC9t5Lp0/view?usp=sharing).

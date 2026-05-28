@@ -1,0 +1,38 @@
+# Python dependencies (tested with conda environment ssKIND, Python 3.10)
+# Install via: pip install -r requirements.txt
+
+# Core single-cell / spatial
+anndata==0.11.4
+scanpy==1.11.5
+scvi-tools==1.3.2
+scrublet==0.2.3
+umap-learn==0.5.9.post2
+leidenalg==0.10.2
+pynndescent==0.5.13
+harmonypy==2.0.0
+
+# GWAS / scDRS
+scdrs==1.0.2
+
+# Differential expression
+pydeseq2==0.5.2
+
+# NeuroCLIP (open_clip fine-tuning)
+torch==2.7.1
+torchvision==0.22.1
+# open_clip: follow install instructions at https://github.com/mlfoundations/open_clip
+
+# General
+numpy==2.2.5
+pandas==2.3.2
+scipy==1.15.3
+matplotlib==3.10.6
+seaborn==0.13.2
+scikit-learn==1.7.2
+statsmodels==0.14.5
+networkx==3.4.2
+
+# R dependencies (loaded via OSC module system)
+# module load gcc/12.3.0 R/4.4.0
+# Required R packages: limma, edgeR, clusterProfiler, ggplot2
+# Available in the module_R44 environment (534 packages)
