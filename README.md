@@ -79,7 +79,7 @@ module load gcc/12.3.0 R/4.4.0
 
 | Resource | Link |
 |----------|------|
-| ssKIND web portal | https://bmblx.bmi.osumc.edu/ssKIND/ |
+| ssKIND web portal | https://bmblx.bmi.osumc.edu/sskind/ |
 | ssKIND datasets | https://bmblx.bmi.osumc.edu/sskind/datasets |
 | Data collection & processing agents (AI-integrated) | https://github.com/OSU-BMBL/ssKIND-collection-agents |
 | NeuroCLIP pretrained weights | [Google Drive](https://drive.google.com/file/d/1TMQrVmR093RYcqsp_u70r7iqdC9t5Lp0/view?usp=sharing) |
