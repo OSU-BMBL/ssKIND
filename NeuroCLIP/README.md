@@ -31,4 +31,11 @@ Training uses a single GPU. Checkpoints are saved after every epoch under `./log
 
 ## Weights
 
-The trained NeuroCLIP weights can be downloaded from [Google Drive](https://drive.google.com/file/d/1TMQrVmR093RYcqsp_u70r7iqdC9t5Lp0/view?usp=sharing).
+The trained NeuroCLIP weights (`epoch_3.pt`, CoCa ViT-L/14) can be downloaded from [Google Drive](https://drive.google.com/file/d/1UltrWqggNDKcbwD-4-PQwB-v6I8IGFYD/view?usp=sharing).
+
+After downloading, verify the file:
+
+```bash
+md5sum epoch_3.pt
+# b540618edcfa2989810cf687983b3b66  epoch_3.pt
+```
