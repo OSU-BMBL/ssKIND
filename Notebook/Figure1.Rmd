@@ -1,0 +1,603 @@
+---
+title: "ssKIND Figure 1B–I: data summary"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+---
+
+<!--
+Input:  data/Table S2. Summary of single-cell RNA sequencing datasets in ssKIND.xlsx  (Table S2, single-cell/single-nucleus RNA-seq samples)
+        data/Table S3. Summary of spatial transcriptomic datasets in ssKIND.xlsx  (Table S3, spatial transcriptomics samples)
+You can download it from our supplementary tables.
+Render: Rscript -e 'rmarkdown::render("Figure1.Rmd")'
+Output: intermediate/panel*.csv (plotted numbers) and figures/Fig1*.{pdf,png,svg}
+Panels A and J (schematics), the "Conditions" legend, axis breaks and some text labels
+were added in Illustrator.
+-->
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 7, fig.height = 5)
+```
+
+# Setup
+
+```{r libraries}
+suppressPackageStartupMessages({
+  library(readxl)
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(scales)
+  library(statebins)         # rounded tiles
+  library(WeightedTreemaps)  # Voronoi treemap
+  library(reticulate)        # Python chunks (Supplementary Figure 1B, C)
+})
+
+INTER <- "intermediate"
+FIGS  <- "figures"
+dir.create(INTER, showWarnings = FALSE)
+dir.create(FIGS,  showWarnings = FALSE)
+
+FONT <- if ("Arial" %in% systemfonts::system_fonts()$family) "Arial" else "sans"
+theme_set(theme_classic(base_size = 11, base_family = FONT) +
+            theme(panel.grid = element_blank()))
+
+DISEASES  <- c("AD", "MS", "PD", "ALS", "HD", "FTD", "SMA", "SCA", "TSE")
+SC_ORANGE <- "#E9A07A"; SP_GREEN <- "#9AC9A5"; PINK <- "#F8C8CC"; GREY <- "grey70"
+```
+
+```{r helpers}
+read_table <- function(path) {
+  # rows 1-2: title and description; row 3: header; last row: footnote
+  t <- read_excel(path, skip = 2, col_types = "text")
+  t[is.na(t)] <- ""
+  t[t$Dataset_id != "" & t$h5ad_version %in% c("06302025", "06302026"), ]
+}
+
+save_fig <- function(p, name, w, h) {
+  for (ext in c("pdf", "png", "svg"))
+    ggsave(file.path(FIGS, paste0(name, ".", ext)), p, width = w, height = h, dpi = 200,
+           device = if (ext == "pdf") cairo_pdf else NULL)
+}
+
+classify_region <- function(x) {
+  x <- tolower(trimws(x))
+  case_when(
+    x == "" ~ "Unknown",
+    grepl("pbmc|peripheral blood|mononuclear|blood|macrophage|lymph|spleen", x) ~ "PBMC",
+    grepl("organoid|hpsc|hesc|ipsc|npc", x) ~ "Organoid",
+    grepl(paste0("brain|cortex|hippocampus|cerebell|midbrain|forebrain|striatum|spinal|",
+                 "white matter|grey matter|gray matter|thalamus|nigra|gyrus|callosum|",
+                 "cingulate|motor cortex|visual cortex|olfactory|optic tract"), x) ~ "Brain",
+    grepl("colon|ileum|intestin|skin|body", x) ~ "Others",
+    TRUE ~ "Unknown")
+}
+
+young_old <- function(age_bin, species) {    # human > 51 years, mouse > 64.29 weeks = Old
+  case_when(
+    species == "Human" & age_bin %in% c(">78 years", "51.01–78.00 years") ~ "Old",
+    species == "Human" & grepl("years", age_bin) ~ "Young",
+    species == "Mouse" & age_bin %in% c(">77.15 weeks", "64.30–77.14 weeks") ~ "Old",
+    species == "Mouse" & grepl("weeks", age_bin) ~ "Young",
+    TRUE ~ "Unknown")
+}
+
+# geom_tile with rounded corners (statebins' rounded rectangle, centred on x/y)
+`%||%` <- function(a, b) if (is.null(a)) b else a
+GeomRtile <- ggproto("GeomRtile", statebins:::GeomRrect,
+  extra_params = c("na.rm"),
+  setup_data = function(data, params) {
+    data$width  <- data$width  %||% params$width  %||% resolution(data$x, FALSE)
+    data$height <- data$height %||% params$height %||% resolution(data$y, FALSE)
+    transform(data, xmin = x - width / 2, xmax = x + width / 2,
+              ymin = y - height / 2, ymax = y + height / 2, width = NULL, height = NULL)
+  },
+  default_aes = aes(fill = NA, colour = NA, size = 0.2, linetype = 1, alpha = NA,
+                    width = NA, height = NA),
+  required_aes = c("x", "y"),
+  draw_key = draw_key_polygon)
+geom_rtile <- function(mapping = NULL, data = NULL, radius = unit(0.25, "cm"), ...) {
+  layer(geom = GeomRtile, data = data, mapping = mapping, stat = "identity",
+        position = "identity", inherit.aes = TRUE, show.legend = NA,
+        params = list(radius = radius, na.rm = FALSE, ...))
+}
+```
+
+# 1. Tables to plotted numbers
+
+```{r load}
+s2 <- read_table("data/Table S2. Summary of single-cell RNA sequencing datasets in ssKIND.xlsx")
+s3 <- read_table("data/Table S3. Summary of spatial transcriptomic datasets in ssKIND.xlsx")
+s2$cells <- as.numeric(s2$Cell_number_filtered)
+s3$cells <- as.numeric(s3$N_cells_after_qc)
+stopifnot(nrow(s2) == 5958, nrow(s3) == 1658, !anyNA(s2$cells), !anyNA(s3$cells),
+          !anyDuplicated(s2$Dataset_id), !anyDuplicated(s3$Dataset_id))
+```
+
+**Panel B** — scRNA-seq cells per disease. Samples are grouped by `Disease_consistent`;
+combined labels (e.g. ALS/FTD) count towards each disease; Mixed and status-unknown
+samples are not shown.
+
+```{r panelB-data}
+b <- s2 %>%
+  separate_rows(Disease_consistent, sep = "/") %>%
+  filter(cells > 0, Disease_consistent %in% c(DISEASES, "Healthy")) %>%
+  group_by(Category = Disease_consistent) %>%
+  summarise(cells = sum(cells), samples = n(), .groups = "drop") %>%
+  mutate(Status = ifelse(Category == "Healthy", "Healthy", "Disease"))
+write.csv(b, file.path(INTER, "panelB_scRNA_cells_by_disease.csv"), row.names = FALSE)
+```
+
+**Panel C** — spatial cells (cell-level platforms) and spots (spot-level platforms) after
+QC, per disease; healthy samples of all diseases form one bar.
+
+```{r panelC-data}
+CELL_LEVEL <- c("CosMx", "ISS", "MERFISH", "MERSCOPE", "STARmap PLUS", "Xenium",
+                "In situ 2D-RNaseq")
+SPOT_LEVEL <- c("Visium", "Visium-like", "Slide-seq", "Slide-seqV2", "GeoMx",
+                "High-Definition Spatial Transcriptomics (HDST)", "Stereo-seq")
+s3 <- s3 %>% mutate(
+  Level = case_when(Methodology %in% CELL_LEVEL ~ "Cell level",
+                    Methodology %in% SPOT_LEVEL ~ "Spot level", TRUE ~ "Unknown"),
+  Status_clean = ifelse(Status %in% c("Healthy", "Disease"), Status, "Unknown"))
+cc <- s3 %>%
+  filter(Level != "Unknown", Status_clean != "Unknown", cells > 0) %>%
+  mutate(Category = ifelse(Status_clean == "Healthy", "Healthy", Disease)) %>%
+  group_by(Level, Category) %>%
+  summarise(cells = sum(cells), samples = n(), .groups = "drop")
+write.csv(cc, file.path(INTER, "panelC_spatial_cells_spots_by_disease.csv"), row.names = FALSE)
+```
+
+**Panels D and E** — number of samples per disease and metadata category.
+
+```{r panelDE-data}
+heat_counts <- function(d, groups) {
+  bind_rows(lapply(names(groups), function(g)
+    d %>% count(Disease, Category = .data[[groups[[g]]$col]], name = "Count") %>%
+      complete(Disease, Category = groups[[g]]$levels, fill = list(Count = 0)) %>%
+      filter(Category %in% groups[[g]]$levels) %>%
+      mutate(Group = g)))
+}
+
+d_sc <- s2 %>% mutate(
+  Sex_c     = ifelse(Sex %in% c("Female", "Male"), Sex, "Unknown"),
+  Species_c = ifelse(Species %in% c("Human", "Mouse"), Species, "Others"),
+  Status_c  = ifelse(Status %in% c("Healthy", "Disease"), Status, "Unknown"),
+  Tech_c    = case_when(Methodology == "Single-cell RNA sequencing" ~ "scRNA-seq",
+                        Methodology == "Single-nucleus RNA sequencing" ~ "snRNA-seq",
+                        TRUE ~ "Unknown"),
+  Tissue_c  = classify_region(Brain_region),
+  Age_c     = young_old(Age_bin, Species))
+groups_sc <- list(
+  Sex     = list(col = "Sex_c",     levels = c("Female", "Male", "Unknown")),
+  Species = list(col = "Species_c", levels = c("Human", "Mouse", "Others")),
+  Status  = list(col = "Status_c",  levels = c("Healthy", "Disease", "Unknown")),
+  Tech    = list(col = "Tech_c",    levels = c("scRNA-seq", "snRNA-seq", "Unknown")),
+  Tissue  = list(col = "Tissue_c",  levels = c("Brain", "PBMC", "Organoid", "Others", "Unknown")),
+  Age     = list(col = "Age_c",     levels = c("Young", "Old", "Unknown")))
+write.csv(heat_counts(d_sc, groups_sc), file.path(INTER, "panelD_scRNA_sample_heatmap.csv"),
+          row.names = FALSE)
+
+d_sp <- s3 %>% mutate(
+  Sex_c     = ifelse(Sex %in% c("Female", "Male"), Sex, "Unknown"),
+  Species_c = Species,
+  Status_c  = Status_clean,
+  Tech_c    = Level,
+  Tissue_c  = classify_region(Brain_region),
+  Age_c     = young_old(Age_bin, Species))
+groups_sp <- list(
+  Sex     = list(col = "Sex_c",     levels = c("Female", "Male", "Unknown")),
+  Species = list(col = "Species_c", levels = c("Human", "Mouse")),
+  Status  = list(col = "Status_c",  levels = c("Healthy", "Disease", "Unknown")),
+  Tech    = list(col = "Tech_c",    levels = c("Cell level", "Spot level", "Unknown")),
+  Tissue  = list(col = "Tissue_c",  levels = c("Brain", "Organoid", "Unknown")),
+  Age     = list(col = "Age_c",     levels = c("Young", "Old", "Unknown")))
+stopifnot(all(d_sp$Tissue_c %in% groups_sp$Tissue$levels))
+write.csv(heat_counts(d_sp, groups_sp), file.path(INTER, "panelE_spatial_sample_heatmap.csv"),
+          row.names = FALSE)
+```
+
+**Panels F, G, H** — scRNA-seq samples per species, per age bin (human, mouse) and per sex.
+
+```{r panelFGH-data}
+SPECIES_LABEL <- c("Human" = "Human", "Mouse" = "Mouse", "Fruit fly" = "D. melanogaster",
+                   "Marmoset" = "C. jacchus", "Zebrafish" = "Zebrafish",
+                   "Tree shrew" = "T. belangeri", "Rat" = "R. norvegicus",
+                   "Rhesus macaque" = "M. mulatta", "Pig" = "S. scrofa")
+f <- s2 %>% count(Species, name = "samples") %>%
+  mutate(Label = SPECIES_LABEL[Species]) %>% arrange(desc(samples))
+stopifnot(!anyNA(f$Label))
+write.csv(f, file.path(INTER, "panelF_scRNA_samples_by_species.csv"), row.names = FALSE)
+
+HUMAN_BINS <- c("0.00–0.50 years", "0.51–11.50 years", "11.51–20.00 years",
+                "20.01–51.00 years", "51.01–78.00 years", ">78 years")
+MOUSE_BINS <- c("ED", "0.00–4.00 weeks", "4.01–6.00 weeks", "6.01–10.00 weeks",
+                "10.01–64.29 weeks", "64.30–77.14 weeks", ">77.15 weeks")
+g <- bind_rows(
+  s2 %>% filter(Species == "Human", Age_bin %in% HUMAN_BINS) %>% count(Species, Age_bin, name = "samples"),
+  s2 %>% filter(Species == "Mouse", Age_bin %in% MOUSE_BINS) %>% count(Species, Age_bin, name = "samples"))
+write.csv(g, file.path(INTER, "panelG_scRNA_samples_by_age.csv"), row.names = FALSE)
+
+h <- s2 %>% filter(Species %in% c("Human", "Mouse"), Sex %in% c("Female", "Male")) %>%
+  count(Species, Sex, name = "samples")
+write.csv(h, file.path(INTER, "panelH_scRNA_samples_by_sex.csv"), row.names = FALSE)
+```
+
+**Panel I** — spatial samples per technology.
+
+```{r panelI-data}
+i <- s3 %>% filter(Methodology != "", tolower(Methodology) != "no data available") %>%
+  mutate(Protocol = case_when(
+    Methodology %in% c("Visium", "Visium-like") ~ "Visium",
+    Methodology %in% c("Slide-seq", "Slide-seqV2") ~ "Slide-seq",
+    Methodology == "High-Definition Spatial Transcriptomics (HDST)" ~ "HDST",
+    Methodology == "STARmap PLUS" ~ "STARmap",
+    Methodology == "In situ 2D-RNaseq" ~ "In situ RNAseq",
+    TRUE ~ Methodology)) %>%
+  count(Protocol, name = "samples") %>% arrange(desc(samples))
+write.csv(i, file.path(INTER, "panelI_spatial_samples_by_technology.csv"), row.names = FALSE)
+```
+
+# 2. Figures
+
+## B
+
+```{r panelB, fig.width = 4, fig.height = 4}
+b <- read.csv(file.path(INTER, "panelB_scRNA_cells_by_disease.csv"))
+b$Category <- factor(b$Category, levels = rev(c(DISEASES, "Healthy")))
+pB <- ggplot(b, aes(cells / 1e6, Category, fill = Status)) +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = sprintf("%.2fM", cells / 1e6)), hjust = -0.1, size = 3, family = FONT) +
+  scale_fill_manual(values = c(Disease = SC_ORANGE, Healthy = GREY), guide = "none") +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.25))) +
+  labs(x = "# of cells (millions)", y = NULL)
+pB; save_fig(pB, "Fig1B_scRNA_cells_by_disease", 4, 4)
+```
+
+## C
+
+```{r panelC, fig.width = 5, fig.height = 4.5}
+cc <- read.csv(file.path(INTER, "panelC_spatial_cells_spots_by_disease.csv"))
+cc <- cc %>% mutate(
+  Category = factor(Category, levels = c(intersect(DISEASES, Category), "Healthy")),
+  Panel = ifelse(Category == "Healthy", "Healthy", "Disease"),
+  y = ifelse(Level == "Spot level", cells, -cells) / 1e6)   # spot level up, cell level down
+pC <- ggplot(cc, aes(Category, y, fill = Panel)) +
+  geom_col(width = 0.6) +
+  geom_hline(yintercept = 0, linewidth = 0.3) +
+  geom_text(aes(label = ifelse(abs(y) < 0.01, "<0.01M", sprintf("%.2fM", abs(y))),
+                vjust = ifelse(y > 0, -0.4, 1.3)), size = 3, family = FONT) +
+  facet_grid(. ~ Panel, scales = "free", space = "free_x") +
+  scale_fill_manual(values = c(Disease = SP_GREEN, Healthy = GREY), guide = "none") +
+  scale_y_continuous(labels = function(v) abs(v), expand = expansion(mult = 0.15)) +
+  labs(x = NULL, y = "Total number (millions)\nspot level (up) / cell level (down)") +
+  theme(strip.text = element_blank(), strip.background = element_blank())
+pC; save_fig(pC, "Fig1C_spatial_cells_spots_by_disease", 5, 4.5)
+```
+
+## D and E
+
+```{r heatmap-fun}
+plot_heatmap <- function(df, groups, colors, stops) {
+  diseases <- intersect(DISEASES, df$Disease[df$Count > 0])
+  xm <- bind_rows(lapply(names(groups), function(g)
+    tibble(Group = g, Category = groups[[g]]$levels))) %>%
+    mutate(gi = match(Group, names(groups)), x0 = seq_along(Category) + 0.5 * (gi - 1))
+  df <- df %>% filter(Disease %in% diseases) %>%
+    left_join(xm, by = c("Group", "Category")) %>%
+    mutate(y0 = match(Disease, diseases))
+  mx <- max(df$Count)
+  heads <- xm %>% group_by(Group) %>%
+    summarise(x = mean(x0), lo = min(x0) - 0.4, hi = max(x0) + 0.4)
+  ggplot(df, aes(x0, y0, fill = Count)) +
+    geom_rtile(width = 0.9, height = 0.9, colour = "#F1F0EE") +
+    annotate("segment", x = heads$lo, xend = heads$hi, y = 0.3, yend = 0.3, linewidth = 0.8) +
+    annotate("text", x = heads$x, y = -0.2, label = heads$Group, family = FONT, size = 3.5) +
+    scale_fill_gradientn(name = "# of samples", colours = colors,
+                         values = rescale(c(stops, mx), to = c(0, 1), from = c(0, mx)),
+                         limits = c(0, mx), breaks = c(0, stops[stops > 0 & stops < mx], mx)) +
+    scale_x_continuous(breaks = xm$x0, labels = xm$Category, expand = c(0.01, 0.01)) +
+    scale_y_reverse(breaks = seq_along(diseases), labels = diseases, expand = c(0.02, 0.02)) +
+    coord_fixed(clip = "off") +
+    labs(x = NULL, y = NULL) +
+    theme(axis.line = element_blank(), axis.ticks = element_blank(),
+          axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5))
+}
+```
+
+```{r panelD, fig.width = 12, fig.height = 8}
+pD <- plot_heatmap(read.csv(file.path(INTER, "panelD_scRNA_sample_heatmap.csv")), groups_sc,
+                   colors = c("#FBFAFA", "#F8E4CB", "#F3D4AF", "#e19a6b", "#F79662"),
+                   stops = c(0, 200, 400, 800))
+pD; save_fig(pD, "Fig1D_scRNA_sample_heatmap", 12, 8)
+```
+
+```{r panelE, fig.width = 14, fig.height = 8}
+pE <- plot_heatmap(read.csv(file.path(INTER, "panelE_spatial_sample_heatmap.csv")), groups_sp,
+                   colors = c("#FBFAFA", "#C2EBCC", "#99D1A6", "#9AC9A5", "#8BCB9A"),
+                   stops = c(0, 100, 200, 400))
+pE; save_fig(pE, "Fig1E_spatial_sample_heatmap", 14, 8)
+```
+
+## F
+
+```{r panelF, fig.width = 4, fig.height = 3.5}
+f <- read.csv(file.path(INTER, "panelF_scRNA_samples_by_species.csv"))
+f$Label <- factor(f$Label, levels = rev(f$Label))
+pF <- ggplot(f, aes(samples, Label, fill = Species %in% c("Human", "Mouse"))) +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = comma(samples)), hjust = -0.15, size = 3, family = FONT) +
+  scale_fill_manual(values = c(`TRUE` = PINK, `FALSE` = GREY), guide = "none") +
+  scale_x_log10(expand = expansion(mult = c(0, 0.2))) +
+  labs(x = "# of samples", y = NULL) +
+  theme(axis.text.y = element_text(
+    face = ifelse(levels(f$Label) %in% c("Human", "Mouse", "Zebrafish"), "plain", "italic")))
+pF; save_fig(pF, "Fig1F_scRNA_samples_by_species", 4, 3.5)
+```
+
+## G
+
+```{r panelG, fig.width = 5, fig.height = 5}
+g <- read.csv(file.path(INTER, "panelG_scRNA_samples_by_age.csv"))
+g$Age_bin <- factor(g$Age_bin, levels = c(HUMAN_BINS, MOUSE_BINS))
+pG <- ggplot(g, aes(Age_bin, samples)) +
+  geom_col(width = 0.6, fill = PINK) +
+  geom_text(aes(label = comma(samples)), vjust = -0.4, size = 3, family = FONT) +
+  facet_wrap(~ Species, ncol = 1, scales = "free") +
+  scale_x_discrete(labels = function(x) sub(" (years|weeks)$", "", sub("^ED$", "GW", x))) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(x = "Years (human) / weeks (mouse)", y = "# of samples") +
+  theme(strip.background = element_blank(), strip.text = element_text(face = "bold", hjust = 0),
+        axis.text.x = element_text(angle = 30, hjust = 1))
+pG; save_fig(pG, "Fig1G_scRNA_samples_by_age", 5, 5)
+```
+
+## H
+
+```{r panelH, fig.width = 2.5, fig.height = 4}
+h <- read.csv(file.path(INTER, "panelH_scRNA_samples_by_sex.csv"))
+pH <- ggplot(h, aes(Sex, samples)) +
+  geom_col(width = 0.5, fill = PINK) +
+  geom_text(aes(label = comma(samples)), vjust = -0.4, size = 3, family = FONT) +
+  facet_wrap(~ Species, ncol = 1, scales = "free_y") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.2))) +
+  labs(x = NULL, y = "# of samples") +
+  theme(strip.background = element_blank(), strip.text = element_text(face = "bold"))
+pH; save_fig(pH, "Fig1H_scRNA_samples_by_sex", 2.5, 4)
+```
+
+## I
+
+```{r panelI, fig.width = 6, fig.height = 5}
+i <- read.csv(file.path(INTER, "panelI_spatial_samples_by_technology.csv"))
+i$Label <- paste0(i$Protocol, "\n", i$samples)
+tm <- voronoiTreemap(data = i, levels = "Label", cell_size = "samples",
+                     shape = "rounded_rect", seed = 42)
+stopifnot(length(tm@cells) == nrow(i),
+          min(sapply(tm@cells, function(z) z$area)) > 1000)   # every technology drawn
+for (ext in c("pdf", "png", "svg")) {
+  fn <- file.path(FIGS, paste0("Fig1I_spatial_technology_treemap.", ext))
+  switch(ext, pdf = cairo_pdf(fn, 6, 5), png = png(fn, 6, 5, units = "in", res = 200),
+         svg = svglite::svglite(fn, 6, 5))
+  drawTreemap(tm, label_size = 2.5, label_color = "white", border_size = 3)
+  dev.off()
+}
+drawTreemap(tm, label_size = 2.5, label_color = "white", border_size = 3)
+```
+
+# Supplementary Figure 1 (related to Figure 1)
+
+## B and C: brain-region hierarchy
+
+Samples per `brain_region_level1` → `level2` → `level3` for scRNA-seq (B, Table S2)
+and spatial transcriptomics (C, Table S3). Samples with an empty, Unknown or Mixed level
+are not shown. Drawn with Python (plotly + kaleido) through reticulate.
+
+```{python figS1BC-data}
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+
+LV = ["brain_region_level1", "brain_region_level2", "brain_region_level3"]
+# fixed colours (same as the original notebook / Fig. 2-5 region colours)
+REGION_ABBR = {
+    "Motor Cortex": "MCX", "Prefrontal Cortex": "PFC", "Insular Cortex": "InsC",
+    "Calcarine Cortex": "CalC", "Occipitaltemporal Cortex": "OTC", "Visual Cortex": "VC",
+    "Somatosensory Cortex": "SSC", "Superior Parietal Gyrus": "SPG",
+    "Entorhinal Cortex": "EC", "Temporal Gyrus": "TG", "Caudate Nucleus": "CN",
+    "Nucleus Accumbens": "NAc", "Putamen": "Put", "Striatum": "Str",
+    "Substantia Nigra": "SN", "Cingulate Cortex": "CingC", "Hippocampus": "HPC",
+    "Thalamus": "Thal", "Frontal Lobe": "FL", "Middle Frontal Gyrus": "MFG",
+    "Parietal Lobe": "PL", "Cerebral Cortex": "CC", "Spinal Cord": "SC",
+    "Subpial": "Subp", "Midbrain": "MB", "Pons": "Pns", "Cerebellum": "Cb",
+    "Gray Matter": "GM", "White Matter": "WM", "Temporal Lobe": "TL", "Occipital Lobe": "OL"}
+REGION_COLORS = {
+    "PFC": "#E69F00", "MCX": "#0072B2", "SSC": "#D55E00", "MFG": "#2CA02C",
+    "CingC": "#E91E8C", "InsC": "#1ABC9C", "TL": "#BCBD22", "TG": "#708090",
+    "OTC": "#6B6ECF", "EC": "#E15759", "OL": "#009E73", "VC": "#EDC948",
+    "CalC": "#9467BD", "SPG": "#5DADE2", "PL": "#8C564B", "HPC": "#FF9DA7",
+    "CN": "#0072B2", "Put": "#D55E00", "NAc": "#86BCB6", "Str": "#E69F00",
+    "SN": "#98DF8A", "MB": "#AEC7E8", "Thal": "#D4A6C8", "Cb": "#BCBD22",
+    "Pns": "#BAB0AC", "SC": "#E15759", "Subp": "#76B7B2", "GM": "#D4A6C8", "WM": "#CFCFCF"}
+REGION_FIXED = {f: REGION_COLORS[a] for f, a in REGION_ABBR.items() if a in REGION_COLORS}
+LEVEL1_COLORS = {
+    "cerebral cortex": "#4C78A8", "limbic system": "#F58518", "basal ganglia": "#54A24B",
+    "brainstem": "#B279A2", "cerebellum": "#BCBD22", "spinal cord": "#E15759",
+    "white matter": "#CFCFCF", "gray matter": "#D4A6C8", "cerebrospinal fluid": "#76B7B2"}
+FALLBACK = px.colors.qualitative.Set3 + px.colors.qualitative.Pastel + px.colors.qualitative.Safe
+
+
+def sankey_links(t):
+    """level1->level2 and level2->level3 sample counts; rows with an empty, Unknown or
+    Mixed level are dropped."""
+    p = t[LV].apply(lambda s: s.str.strip())
+    p = p[~p.apply(lambda s: s.str.lower().isin(["", "unknown", "mixed"])).any(axis=1)]
+    out = []
+    for a, b, la, lb in ((LV[0], LV[1], "L1", "L2"), (LV[1], LV[2], "L2", "L3")):
+        g = p.groupby([a, b]).size().reset_index(name="samples")
+        out.append(pd.DataFrame({"source": la + "::" + g[a], "target": lb + "::" + g[b],
+                                 "samples": g.samples}))
+    return pd.concat(out, ignore_index=True)
+
+
+def node_order(links):
+    tot = {}
+    for r in links.itertuples():
+        tot[r.source] = tot.get(r.source, 0) + r.samples
+        tot[r.target] = tot.get(r.target, 0) + r.samples
+    return sorted(tot, key=lambda n: (n[:2], -tot[n], n.split("::", 1)[1])), tot
+
+
+def node_colors(nodes, seed_nodes=()):
+    """Fixed colours first; other labels take the next fallback colour in node order.
+    seed_nodes (the 06302025 release) are coloured first so published colours are kept."""
+    fb = {}
+    def col(n):
+        layer, short = n[:2], n.split("::", 1)[1]
+        if layer == "L1" and short.lower() in LEVEL1_COLORS:
+            return LEVEL1_COLORS[short.lower()]
+        if short in REGION_FIXED:
+            return REGION_FIXED[short]
+        if short not in fb:
+            fb[short] = FALLBACK[len(fb) % len(FALLBACK)]
+        return fb[short]
+    for n in seed_nodes:
+        col(n)
+    return {n: col(n) for n in nodes}
+
+
+def rgb(c):
+    if c.startswith("rgb"):                      # plotly palettes mix "rgb(r,g,b)" and hex
+        return tuple(int(v) for v in c[c.index("(") + 1:c.index(")")].split(",")[:3])
+    c = c.lstrip("#")
+    return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def read_table(path):
+    t = pd.read_excel(path, header=2, dtype=str, keep_default_na=False)
+    return t[(t.Dataset_id != "") & t.h5ad_version.isin(["06302025", "06302026"])]
+
+
+# level-2/3 colour used for this node in the published Supplementary Figure 1C
+PINNED = {"S1C": {"Cerebral Cortex": "#FB8072"}}
+
+for panel, path in (("S1B", "data/Table S2. Summary of single-cell RNA sequencing datasets in ssKIND.xlsx"),
+                    ("S1C", "data/Table S3. Summary of spatial transcriptomic datasets in ssKIND.xlsx")):
+    t = read_table(path)
+    links = sankey_links(t)
+    nodes, _ = node_order(links)
+    seed, _ = node_order(sankey_links(t[t.h5ad_version == "06302025"]))
+    col = node_colors(nodes, seed)
+    for n in nodes:
+        if not n.startswith("L1"):                   # level-1 nodes keep their fixed colours
+            col[n] = PINNED.get(panel, {}).get(n.split("::", 1)[1], col[n])
+    links.to_csv(f"intermediate/fig{panel}_sankey_links.csv", index=False)
+    pd.DataFrame({"node": list(col), "color": list(col.values())}).to_csv(
+        f"intermediate/fig{panel}_sankey_node_colors.csv", index=False)
+    print(panel, len(t), "samples;", int(links[links.source.str.startswith("L1")].samples.sum()),
+          "with all three levels")
+```
+
+```{python figS1BC}
+def draw_sankey(links, colors, out_stem, width=650, height=750, font=14):
+    nodes, tot = node_order(links)
+    idx = {n: i for i, n in enumerate(nodes)}
+    # node positions: three fixed columns; height proportional to flow, minimum height
+    x_of = {"L1": 0.02, "L2": 0.27, "L3": 0.88}
+    y = {}
+    pad, hmin = 0.004, 0.018
+    for layer in ("L1", "L2", "L3"):
+        ns = [n for n in nodes if n.startswith(layer)]
+        if len(ns) == 1:
+            y[ns[0]] = 0.5
+            continue
+        T = sum(tot[n] for n in ns)
+        avail = 1 - pad * (len(ns) - 1)
+        raw = [tot[n] / T for n in ns]
+        small = [r * avail < hmin for r in raw]
+        big = sum(r for r, s in zip(raw, small) if not s)
+        rem = max(avail - hmin * sum(small), 0)
+        cur = 0.0
+        for n, r, s in zip(ns, raw, small):
+            h = hmin if s else r / big * rem
+            y[n] = cur + h / 2
+            cur += h + pad
+    # link colour: source/target blend (the HTML gradient of the original cannot be exported)
+    lc = []
+    for r in links.itertuples():
+        a, b = rgb(colors[r.source]), rgb(colors[r.target])
+        lc.append("rgba({},{},{},0.42)".format(*(int(a[k] * 0.55 + b[k] * 0.45) for k in range(3))))
+    fig = go.Figure(go.Sankey(
+        arrangement="fixed",
+        node=dict(pad=15, thickness=10, line=dict(color="rgba(40,40,40,0.8)", width=0.5),
+                  label=[n.split("::", 1)[1] for n in nodes], color=[colors[n] for n in nodes],
+                  x=[x_of[n[:2]] for n in nodes], y=[y[n] for n in nodes]),
+        link=dict(source=[idx[s] for s in links.source], target=[idx[t] for t in links.target],
+                  value=links.samples.tolist(), color=lc)))
+    fig.update_layout(font=dict(family="Arial", size=font), width=width, height=height,
+                      margin=dict(l=20, r=20, t=20, b=50), paper_bgcolor="white")
+    for xx, lab in ((0.0, "Level 1"), (0.27, "Level 2"), (0.97, "Level 3")):
+        fig.add_annotation(x=xx, y=-0.05, xref="paper", yref="paper", text=lab,
+                           showarrow=False, font=dict(size=font + 2, color="black"))
+    for ext in ("png", "pdf", "svg"):
+        fig.write_image(f"{out_stem}.{ext}", scale=2 if ext == "png" else 1)
+    return fig
+
+
+for panel, stem in (("S1B", "FigS1B_scRNA_brain_region_sankey"),
+                    ("S1C", "FigS1C_spatial_brain_region_sankey")):
+    links = pd.read_csv(f"intermediate/fig{panel}_sankey_links.csv")
+    col = pd.read_csv(f"intermediate/fig{panel}_sankey_node_colors.csv").set_index("node").color.to_dict()
+    draw_sankey(links, col, f"figures/{stem}")
+```
+
+```{r figS1BC-show, out.width = "65%"}
+knitr::include_graphics(file.path(FIGS, c("FigS1B_scRNA_brain_region_sankey.png",
+                                          "FigS1C_spatial_brain_region_sankey.png")))
+```
+
+## D and E: Braak stage
+
+scRNA-seq samples per Braak stage bin (`Braak_bin` in Table S2), stacked by the
+study disease (`Disease`): AD and PD studies (D), ALS and FTD studies (E).
+
+```{r figS1-data}
+s1 <- s2 %>%
+  filter(Disease %in% c("AD", "PD", "ALS", "FTD"),
+         Braak_bin %in% c("0–2", "3–4", "5–6")) %>%
+  count(Disease, Braak_bin, name = "samples") %>%
+  mutate(Panel = ifelse(Disease %in% c("AD", "PD"), "D", "E"))
+write.csv(s1, file.path(INTER, "figS1_scRNA_samples_by_braak.csv"), row.names = FALSE)
+```
+
+```{r figS1, fig.width = 4.5, fig.height = 3}
+s1 <- read.csv(file.path(INTER, "figS1_scRNA_samples_by_braak.csv"))
+S1_COLORS <- c(AD = "#AACCAA", PD = "#F8766D", ALS = "#9A0F03", FTD = "#C77CFF")
+s1$Braak_bin <- factor(s1$Braak_bin, levels = c("0–2", "3–4", "5–6"),
+                       labels = c("0 - II", "III - IV", "V - VI"))
+s1$Disease <- factor(s1$Disease, levels = c("PD", "AD", "FTD", "ALS"))  # first level on top
+ymax <- max(tapply(s1$samples, paste(s1$Panel, s1$Braak_bin), sum)) * 1.15
+stage_bar <- function(d, xlab) {
+  tot <- d %>% group_by(Braak_bin) %>% summarise(samples = sum(samples))
+  ggplot(d, aes(Braak_bin, samples)) +
+    geom_col(aes(fill = Disease), width = 0.6) +
+    geom_text(data = tot, aes(label = comma(samples)), vjust = -0.4, size = 3.5, family = FONT) +
+    scale_fill_manual(values = S1_COLORS, breaks = rev(levels(droplevels(d$Disease))), name = NULL) +
+    scale_x_discrete(drop = FALSE) +
+    scale_y_continuous(limits = c(0, ymax), expand = expansion(mult = c(0, 0))) +
+    labs(x = xlab, y = "# of samples") +
+    theme(legend.position = "right", legend.justification = "top")
+}
+pS1D <- stage_bar(filter(s1, Panel == "D"), "Braak stage, AD and PD studies")
+pS1E <- stage_bar(filter(s1, Panel == "E"), "Braak stage, ALS and FTD studies")
+pS1D; save_fig(pS1D, "FigS1D_scRNA_samples_by_braak_AD_PD", 4.5, 3)
+pS1E; save_fig(pS1E, "FigS1E_scRNA_samples_by_braak_ALS_FTD", 4.5, 3)
+```
+
+# Session info
+
+```{r session}
+sessionInfo()
+```
